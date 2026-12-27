@@ -127,8 +127,91 @@
         try { localStorage.removeItem(USER_KEY); } catch (err) {}
       } else if (msg.type === 'REQUEST_AUTH_SESSION' || msg.type === 'QLTC_REQUEST_SESSION') {
         sendStoredSession();
+      } else if (msg.type === 'QLTC_VOICE_START') {
+        if (e.source) voiceReplyTarget = e.source;
+        startParentVoice(msg.lang || 'vi-VN', msg.target || 'entry');
+      } else if (msg.type === 'QLTC_VOICE_STOP') {
+        if (e.source) voiceReplyTarget = e.source;
+        stopParentVoice();
       }
     });
+
+    /* Cầu nối Micro ở lớp vỏ ngoài (mongduchung.github.io) để vượt sandbox Google Apps Script */
+    let voiceRec = null;
+    let voiceTranscript = '';
+    let voiceTarget = 'entry';
+    let voiceReplyTarget = null;
+
+    function postVoice(payload) {
+      try {
+        if (voiceReplyTarget && typeof voiceReplyTarget.postMessage === 'function') {
+          voiceReplyTarget.postMessage(payload, '*');
+          return;
+        }
+      } catch (e) {}
+      try {
+        if (frame && frame.contentWindow) frame.contentWindow.postMessage(payload, '*');
+      } catch (e) {}
+    }
+
+    function stopParentVoice() {
+      if (voiceRec) {
+        try { voiceRec.stop(); } catch (e) {
+          try { voiceRec.abort(); } catch (err) {}
+          voiceRec = null;
+        }
+      }
+    }
+
+    function startParentVoice(lang, target) {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        postVoice({ type: 'QLTC_VOICE_ERROR', code: 'unsupported', message: 'Trình duyệt không hỗ trợ Micro trực tiếp — bấm nút Micro trên bàn phím nhé', target: target });
+        return;
+      }
+      if (voiceRec) {
+        try { voiceRec.abort(); } catch (e) {}
+        voiceRec = null;
+      }
+      voiceTranscript = '';
+      voiceTarget = target || 'entry';
+      try {
+        const rec = new SR();
+        rec.lang = lang || 'vi-VN';
+        rec.interimResults = true;
+        rec.continuous = false;
+        voiceRec = rec;
+
+        rec.onstart = function () {
+          postVoice({ type: 'QLTC_VOICE_STATE', state: 'listening', target: voiceTarget });
+        };
+        rec.onresult = function (ev) {
+          let full = '';
+          for (let i = 0; i < ev.results.length; i++) full += ev.results[i][0].transcript;
+          voiceTranscript = full.trim();
+          postVoice({ type: 'QLTC_VOICE_PARTIAL', text: voiceTranscript, target: voiceTarget });
+        };
+        rec.onerror = function (ev) {
+          const code = (ev && ev.error) || 'error';
+          voiceRec = null;
+          postVoice({ type: 'QLTC_VOICE_ERROR', code: code, target: voiceTarget });
+        };
+        rec.onend = function () {
+          const text = voiceTranscript.trim();
+          const tgt = voiceTarget;
+          voiceRec = null;
+          voiceTranscript = '';
+          postVoice({ type: 'QLTC_VOICE_STATE', state: 'ended', target: tgt });
+          if (text) postVoice({ type: 'QLTC_VOICE_RESULT', text: text, target: tgt });
+        };
+        rec.start();
+        // Báo đã bắt đầu nhận lệnh ngay để iframe không chạy fallback nhầm
+        postVoice({ type: 'QLTC_VOICE_STATE', state: 'listening', target: voiceTarget });
+      } catch (err) {
+        voiceRec = null;
+        postVoice({ type: 'QLTC_VOICE_ERROR', code: 'start-failed', message: 'Không bật được Micro trên thiết bị này', target: voiceTarget });
+      }
+    }
 
     frame.addEventListener('load', function () {
       sendStoredSession();
