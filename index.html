@@ -132,7 +132,7 @@
         startParentVoice(msg.lang || 'vi-VN', msg.target || 'entry');
       } else if (msg.type === 'QLTC_VOICE_STOP') {
         if (e.source) voiceReplyTarget = e.source;
-        stopParentVoice();
+        stopParentVoice(!!msg.abort);
       }
     });
 
@@ -141,6 +141,13 @@
     let voiceTranscript = '';
     let voiceTarget = 'entry';
     let voiceReplyTarget = null;
+    let voiceSilenceTimer = null;
+    let voiceMaxTimer = null;
+
+    function clearVoiceTimers() {
+      if (voiceSilenceTimer) { clearTimeout(voiceSilenceTimer); voiceSilenceTimer = null; }
+      if (voiceMaxTimer) { clearTimeout(voiceMaxTimer); voiceMaxTimer = null; }
+    }
 
     function postVoice(payload) {
       try {
@@ -154,14 +161,30 @@
       } catch (e) {}
     }
 
-    function stopParentVoice() {
+    function stopParentVoice(forceAbort) {
+      clearVoiceTimers();
       if (voiceRec) {
-        try { voiceRec.stop(); } catch (e) {
-          try { voiceRec.abort(); } catch (err) {}
+        const r = voiceRec;
+        if (forceAbort) {
+          voiceRec = null;
+          voiceTranscript = '';
+          try { r.abort(); } catch (e) {}
+          postVoice({ type: 'QLTC_VOICE_STATE', state: 'ended', target: voiceTarget });
+          return;
+        }
+        try { r.stop(); } catch (e) {
+          try { r.abort(); } catch (err) {}
           voiceRec = null;
         }
       }
     }
+
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden && voiceRec) stopParentVoice(true);
+    });
+    window.addEventListener('pagehide', function () {
+      if (voiceRec) stopParentVoice(true);
+    });
 
     function startParentVoice(lang, target) {
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -169,6 +192,7 @@
         postVoice({ type: 'QLTC_VOICE_ERROR', code: 'unsupported', message: 'Trình duyệt không hỗ trợ Micro trực tiếp — bấm nút Micro trên bàn phím nhé', target: target });
         return;
       }
+      clearVoiceTimers();
       if (voiceRec) {
         try { voiceRec.abort(); } catch (e) {}
         voiceRec = null;
@@ -187,27 +211,41 @@
         };
         rec.onresult = function (ev) {
           let full = '';
-          for (let i = 0; i < ev.results.length; i++) full += ev.results[i][0].transcript;
+          let lastFinal = false;
+          for (let i = 0; i < ev.results.length; i++) {
+            full += ev.results[i][0].transcript;
+            if (i === ev.results.length - 1 && ev.results[i].isFinal) lastFinal = true;
+          }
           voiceTranscript = full.trim();
           postVoice({ type: 'QLTC_VOICE_PARTIAL', text: voiceTranscript, target: voiceTarget });
+          // Tự động dừng khi người dùng nói xong (tránh bị treo mic trên iOS Safari)
+          if (voiceSilenceTimer) clearTimeout(voiceSilenceTimer);
+          voiceSilenceTimer = setTimeout(function () {
+            stopParentVoice();
+          }, lastFinal ? 600 : 2000);
         };
         rec.onerror = function (ev) {
+          clearVoiceTimers();
           const code = (ev && ev.error) || 'error';
           voiceRec = null;
           postVoice({ type: 'QLTC_VOICE_ERROR', code: code, target: voiceTarget });
         };
         rec.onend = function () {
+          clearVoiceTimers();
           const text = voiceTranscript.trim();
           const tgt = voiceTarget;
           voiceRec = null;
           voiceTranscript = '';
-          postVoice({ type: 'QLTC_VOICE_STATE', state: 'ended', target: tgt });
+          // Gửi RESULT trước STATE 'ended' để iframe giữ đúng target (entry / calendar)
           if (text) postVoice({ type: 'QLTC_VOICE_RESULT', text: text, target: tgt });
+          postVoice({ type: 'QLTC_VOICE_STATE', state: 'ended', target: tgt });
         };
         rec.start();
+        voiceMaxTimer = setTimeout(function () { stopParentVoice(); }, 15000);
         // Báo đã bắt đầu nhận lệnh ngay để iframe không chạy fallback nhầm
         postVoice({ type: 'QLTC_VOICE_STATE', state: 'listening', target: voiceTarget });
       } catch (err) {
+        clearVoiceTimers();
         voiceRec = null;
         postVoice({ type: 'QLTC_VOICE_ERROR', code: 'start-failed', message: 'Không bật được Micro trên thiết bị này', target: voiceTarget });
       }
